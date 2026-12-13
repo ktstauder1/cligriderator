@@ -3,7 +3,7 @@
 # python-gobject from the distribution; this package only installs the
 # Python modules, launcher, desktop entry, icon and man page.
 pkgname=cligrid
-pkgver=4.3.0
+pkgver=4.4.0
 pkgrel=1
 pkgdesc="GTK3 and VTE terminal grid backed by tmux"
 arch=('any')

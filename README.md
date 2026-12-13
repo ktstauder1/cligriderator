@@ -2,25 +2,25 @@
 
 ## Linux downloads
 
-[Download Cli Griderator 4.3.0 for Linux](https://github.com/ktstauder1/cligriderator/releases/tag/linux-v4.3.0).
+[Download Cli Griderator 4.4.0 for Linux](https://github.com/ktstauder1/cligriderator/releases/tag/linux-v4.4.0).
 
 **Debian, Ubuntu, and Pop!_OS:** download
-[`cligrid_4.3.0_all.deb`](https://github.com/ktstauder1/cligriderator/releases/download/linux-v4.3.0/cligrid_4.3.0_all.deb),
+[`cligrid_4.4.0_all.deb`](https://github.com/ktstauder1/cligriderator/releases/download/linux-v4.4.0/cligrid_4.4.0_all.deb),
 then run this from the download directory:
 
 ```bash
-sudo apt install ./cligrid_4.3.0_all.deb
+sudo apt install ./cligrid_4.4.0_all.deb
 cligrid
 ```
 
 **Other Linux distributions:** download
-[`cligrid-4.3.0.tar.gz`](https://github.com/ktstauder1/cligriderator/releases/download/linux-v4.3.0/cligrid-4.3.0.tar.gz).
+[`cligrid-4.4.0.tar.gz`](https://github.com/ktstauder1/cligriderator/releases/download/linux-v4.4.0/cligrid-4.4.0.tar.gz).
 Install Python 3.10 or newer, PyGObject, GTK3, VTE 0.76 or newer, and tmux
 using your distribution's package manager, then run:
 
 ```bash
-tar -xzf cligrid-4.3.0.tar.gz
-cd cligrid-4.3.0
+tar -xzf cligrid-4.4.0.tar.gz
+cd cligrid-4.4.0
 ./install
 ~/bin/cligrid
 ```
@@ -101,6 +101,32 @@ This repository and its Releases are designated official distribution
 locations under section 4 of [LICENSE](LICENSE). The application remains
 freeware under that license; making the source visible does not relicense it
 as open source. Bundled third-party components retain their own licenses.
+
+## Linux 4.4.0
+
+Open **Overview, activity and sessions** from the main menu. Select a pane to
+focus it. The Activity tab keeps the last 200 transitions in memory for the
+current workspace visit. A two-minute pause in output is a hint, not proof
+that a job has stalled. The Sessions tab lists attached, detached, missing and
+unlisted tmux sessions. It can copy an attach command or reconnect an exited pane.
+Ctrl+Shift+A cycles through waiting panes before bells and activity.
+
+Agent labels use the local foreground process as a hint. The optional CPU and
+memory display samples the foreground process group leader on Linux. It excludes
+child processes and remote hosts. The main menu can hide the pane headers or
+enable draggable dividers between columns in regular rows. Master layout keeps
+its spanning cell. Divider positions reset when the grid is rebuilt.
+
+Use **Save snapshot** in the workspace menu to keep the current pane order,
+groups, launch commands, directories and layout. Selecting the snapshot shares
+existing tmux sessions. Custom launch commands run again on selection.
+The pane menu assigns a broadcast group. Enter a dash to remove it.
+Choose the group in Ctrl+Shift+B and verify the checked destinations. A
+successful send means the terminal received input. Check the shell for results.
+
+Opt-in command captures expire after seven days, checked at startup and hourly
+while the grid is open. **Clear captured output** removes cached captures across
+workspaces, including pending captures, without erasing terminal scrollback.
 
 ## About
 
@@ -262,11 +288,39 @@ Keys, all pressed with Ctrl+Shift:
     -                       remove the focused pane
     C / V                   copy / paste (Ctrl+C copies a selection; Ctrl+V pastes)
     G                       find in the focused pane
+    O                       open history / text selection
+    + / [ / backslash       increase / decrease / reset font size
     F                       re-fit
     W                       hide the grid
     ,                       settings
     /                       shortcuts
     Q                       quit
+
+To browse a pane's tmux history, press **Shift+Page Up/Down**, click its
+history button, or drag the scrollbar beside the live terminal. In history,
+use **Up/Down**, **Page Up/Down**, **Home/End**, or the scrollbar. **Esc** or
+**Live** returns to the terminal. History is a snapshot: output keeps running,
+and **Refresh** captures it again. Plain arrow keys retain their normal shell
+behavior in Live.
+
+History supports ordinary text selection, search, copying, saving to a text
+file, and opening in your default editor. Copy uses the selection, or the whole
+snapshot when nothing is selected. With tmux mouse capture enabled, hold Shift
+while dragging in Live, or use the history reader for selection. Settings also
+offers optional copy-on-selection. Ctrl+C without a live selection still
+interrupts the running command.
+
+**Paste into every pane** (Ctrl+Shift+B) opens a broadcast composer to choose destination panes
+and preview text before pasting or executing it. Search every pane searches
+captured history and offers paginated results. The font menu offers fixed size
+or automatic fitting with a minimum readable size; workspaces remember these
+preferences. The workspace menu includes Coding, Monitoring, and Research
+presets. Doctor includes a clipboard round-trip test and the running code path.
+
+For **Copy last command output**, first choose **Enable Bash command capture**
+from the pane menu at an idle Bash prompt. This opt-in hook lasts only for that
+shell and stores its latest output in the private application cache. It refuses
+capture when tmux history has rolled over and boundaries are no longer reliable.
 
 Anything running inside a pane survives a crash, a restart, or `cligrid quit`,
 because every pane is a tmux client. Reattach from any terminal with

@@ -139,7 +139,8 @@ def checks(config_path=None) -> list[dict]:
     def session_check():
         session = os.environ.get("XDG_SESSION_TYPE", "").lower()
         if session in ("wayland", "x11"):
-            return True, session
+            helpers = ", ".join(name for name in ("wl-copy", "wl-paste") if shutil.which(name))
+            return True, session + "; clipboard: GTK async; optional helpers: " + (helpers or "none")
         if not session:
             # WSLg and similar sessions set a display without XDG_SESSION_TYPE.
             display = os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY")
@@ -157,7 +158,8 @@ def checks(config_path=None) -> list[dict]:
           "Install the configured font or choose an installed font in settings.")
     probe("icons", icons_check, "Run install.sh to install all icon sizes.")
     probe("launcher", lambda: ((Path.home() / "bin/cligrid").is_file(),
-          str(Path.home() / "bin/cligrid")), "Run install.sh to install ~/bin/cligrid.")
+          str(Path.home() / "bin/cligrid") + "; code: " + str(Path(__file__).resolve().parent)),
+          "Run install.sh to install ~/bin/cligrid.")
     probe("desktop", lambda: (
           (Path.home() / ".local/share/applications/cligrid.desktop").is_file(),
           str(Path.home() / ".local/share/applications/cligrid.desktop")),

@@ -48,18 +48,25 @@ gi.require_version("Vte", "2.91")
 
 from gi.repository import Gdk, Gio, GLib, Gtk, Pango, PangoCairo, Vte  # noqa: E402
 
+import cligrid_agents as agents  # noqa: E402
+import cligrid_notifications as notifications  # noqa: E402
+import cligrid_settings as settings  # noqa: E402
+import cligrid_sessions as sessions  # noqa: E402
+import cligrid_pane as pane_ops  # noqa: E402
 import cligrid_art as art  # noqa: E402
 import cligrid_control as control  # noqa: E402
 import cligrid_doctor as doctor  # noqa: E402
+import cligrid_interaction as interaction  # noqa: E402
 import cligrid_keymap as keymap  # noqa: E402
 import cligrid_layout as layout  # noqa: E402
+import cligrid_output as output  # noqa: E402
 import cligrid_palette as palette  # noqa: E402
 import cligrid_state as state  # noqa: E402
 import cligrid_workspace as workspace  # noqa: E402
 
 APP = "cligrid"
 APP_TITLE = "Cli Griderator"
-VERSION = "4.3.0"  # keep equal to pyproject.toml; test_cligrid_release.py checks
+VERSION = "4.4.0"  # keep equal to pyproject.toml; test_cligrid_release.py checks
 AUTHOR = "Kutty Stauder"
 ORG = "Konatus Research Group"
 CONFIG_DIR = os.path.join(GLib.get_user_config_dir(), APP)
@@ -125,11 +132,12 @@ DEFAULT_CONFIG = {
     "fit": "maximized",  # maximized (compositor respects panel+dock) | workarea | WxH
     "font": "JetBrainsMono Nerd Font",
     "font_size": 11,
-    "min_font_size": 7,
+    "min_font_size": 10,
     "auto_font": True,  # shrink font so every pane fits min_cols/min_rows
     "min_cols": 60,
     "min_rows": 15,
     "scrollback": 10000,
+    "copy_on_select": False,
     "cursor_blink": False,
     "banner": True,  # ASCII welcome when a pane starts a new tmux session
     "bell_alerts": True,  # pulse a background pane that rings its bell
@@ -184,6 +192,10 @@ DEFAULT_KEYMAP = {
     "slash": "shortcuts", "question": "shortcuts", "questiondown": "shortcuts",
     "W": "hide",
     "Q": "quit",
+    "O": "history",
+    "plus": "font.increase", "equal": "font.increase",
+    "bracketleft": "font.decrease", "braceleft": "font.decrease",
+    "backslash": "font.reset",
 }
 PREFIX_KEY_NAMES = {
     "space": ("space",), "grave": ("grave", "asciitilde"),
@@ -245,6 +257,7 @@ def normalize_panes(raw, count):
             panes.append({
                 "name": str(source[i].get("name", fallback["name"])),
                 "cmd": str(source[i].get("cmd", fallback["cmd"])),
+                **settings.pane_options(source[i]),
             })
         else:
             panes.append(fallback)
@@ -608,21 +621,6 @@ def kill_tmux_session(target):
         return False
 
 
-def detach_tmux_client(target):
-    """Detach the clients of a session without ending the session itself, which
-    is how a workspace switch lets go of a pane without losing its work."""
-    if not target:
-        return False
-    try:
-        subprocess.run(
-            ["tmux", "detach-client", "-s", target],
-            capture_output=True, text=True, timeout=3, check=False,
-        )
-        return True
-    except Exception:
-        return False
-
-
 KEY_LABELS = {"minus": "-", "comma": ",", "slash": "/", "space": "Space",
               "parenright": ")", "period": ".", "KP_Subtract": "-"}
 
@@ -691,6 +689,8 @@ def write_clipboard(text, clipboard=None, primary=None, runner=None):
             ok = True
         except Exception:
             pass
+    if ok:
+        return True
     result = _run_clipboard(["wl-copy"], runner=runner, payload=text.encode("utf-8"))
     if result is not None and getattr(result, "returncode", 1) == 0:
         ok = True
@@ -730,16 +730,7 @@ def paste_into_terminal(term, text):
         return True
     except Exception:
         pass
-    try:
-        term.feed_child(text)
-        return True
-    except Exception:
-        pass
-    try:
-        term.feed_child(text.encode("utf-8"))
-        return True
-    except Exception:
-        return False
+    return False
 
 
 def gtk_clipboards():
@@ -967,7 +958,7 @@ def tmux_capture_argv(target, lines):
     """tmux argv for the last `lines` rows of a session, scrollback included.
     `-S -N` starts N rows back in history; `-J` rejoins wrapped lines so a long
     log line comes back whole."""
-    return ["tmux", "capture-pane", "-p", "-J", "-t", "=" + str(target),
+    return ["tmux", "capture-pane", "-p", "-J", "-t", "=" + str(target) + ":",
             "-S", "-%d" % max(1, int(lines))]
 
 
@@ -1833,9 +1824,12 @@ STATE_CSS = """
   background-color: {hover};
   color: {muted};
 }}
-.window-cligrid .pane-state.state-running {{
-  background-color: {accent_soft};
+.window-cligrid .pane-state.state-idle {{
   color: {accent};
+}}
+.window-cligrid .pane-state.state-running {{
+  background-color: #154431;
+  color: #acffca;
 }}
 .window-cligrid .pane-state.state-waiting {{
   background-color: {warn};
@@ -1846,8 +1840,8 @@ STATE_CSS = """
   color: {on_red};
 }}
 .window-cligrid .pane-state.state-exited {{
-  background-color: {red_soft};
-  color: {red};
+  background-color: {hover};
+  color: {muted};
 }}
 .window-cligrid .pane-branch {{
   color: {purple};
@@ -2088,15 +2082,24 @@ def flatten_config(store):
     for key in ("pane_count", "panes", "layout", "cwd", "stack"):
         if key in active:
             cfg[key] = active[key]
-    cfg["font_size"] = as_int(cfg.get("font_size"), DEFAULT_CONFIG["font_size"])
-    cfg["min_font_size"] = as_int(cfg.get("min_font_size"), DEFAULT_CONFIG["min_font_size"])
+    view = active.get("view")
+    cfg["view"] = {k: view.get(k) is True if isinstance(view, dict) else v
+                   for k, v in settings.VIEW_DEFAULTS.items()}
+    prefs = active.get("font_preferences", {})
+    if isinstance(prefs, dict):
+        for key in ("font", "font_size", "min_font_size", "auto_font"):
+            if key in prefs:
+                cfg[key] = prefs[key]
+    cfg["font_size"] = max(7, min(32, as_int(cfg.get("font_size"), DEFAULT_CONFIG["font_size"])))
+    cfg["min_font_size"] = max(7, min(32, as_int(
+        cfg.get("min_font_size"), DEFAULT_CONFIG["min_font_size"])))
     cfg["min_cols"] = as_int(cfg.get("min_cols"), DEFAULT_CONFIG["min_cols"])
     cfg["min_rows"] = as_int(cfg.get("min_rows"), DEFAULT_CONFIG["min_rows"])
     cfg["scrollback"] = as_int(cfg.get("scrollback"), DEFAULT_CONFIG["scrollback"])
     cfg["auto_font"] = as_bool(cfg.get("auto_font"), True)
     cfg["cursor_blink"] = as_bool(cfg.get("cursor_blink"), False)
     cfg["banner"] = as_bool(cfg.get("banner"), True)
-    for key in ("bell_alerts", "activity_marks", "notify_desktop"):
+    for key in ("bell_alerts", "activity_marks", "notify_desktop", "copy_on_select"):
         cfg[key] = as_bool(cfg.get(key), True)
     cfg["restore_on_start"] = as_bool(cfg.get("restore_on_start"), True)
     cfg["font"] = str(cfg.get("font") or DEFAULT_CONFIG["font"])
@@ -2140,8 +2143,9 @@ def save_config(cfg):
         if key in cfg:
             store[key] = cfg[key]
     store = workspace.update_workspace(
-        store, panes=cfg.get("panes"), pane_count=cfg.get("pane_count"),
-        layout=cfg.get("layout"), cwd=cfg.get("cwd"), stack=cfg.get("stack"))
+        store, view=cfg.get("view", {}), panes=cfg.get("panes"), pane_count=cfg.get("pane_count"),
+        layout=cfg.get("layout"), cwd=cfg.get("cwd"), stack=cfg.get("stack"),
+        font_preferences={key: cfg[key] for key in ("font", "font_size", "min_font_size", "auto_font")})
     set_store(store)
     write_store(_STORE["cfg"])
     return _STORE["cfg"]
@@ -2317,6 +2321,9 @@ class Pane:
         self.exited = False
         self.last_status = None
         self.font_size = app.font_size
+        self.generation = 0
+        self.agent = self.command = self.usage = ""
+        self.sample = None
         self.pending_fresh = False
         self.spawned = False
         self.cwd = app.config.get("cwd") or ""
@@ -2374,7 +2381,9 @@ class Pane:
         # What the pane is doing, plus its git branch, right of the directory.
         self.state_label = styled(Gtk.Label(label=""), "pane-state")
         self.state_label.set_no_show_all(True)
-        self.state_label.set_tooltip_text("Pane state")
+        self.state_label.set_text("idle")
+        self.state_label.get_style_context().add_class("state-idle")
+        reveal(self.state_label)
         self.branch_label = styled(Gtk.Label(label=""), "pane-branch")
         self.branch_label.set_no_show_all(True)
 
@@ -2396,7 +2405,10 @@ class Pane:
             "Pane actions",
             lambda: self.app.popup_menu(self, None, self.more_btn),
         )
-        for button in (self.zoom_btn, find_btn, self.more_btn):
+        history_btn = icon_button("document-open-recent-symbolic", "↕",
+                                  "History / text selection (Shift+Page Up)",
+                                  lambda: self.history.open())
+        for button in (self.zoom_btn, find_btn, history_btn, self.more_btn):
             actions.pack_start(button, False, False, 0)
 
         row.pack_start(self.index, False, False, 0)
@@ -2476,7 +2488,9 @@ class Pane:
             self.find_bar.pack_start(icon_button(icon, fallback, tip, action, "find-btn"), False, False, 0)
 
         overlay = styled(Gtk.Overlay(), "pane-body")
-        overlay.add(self.term)
+        self.history = interaction.HistoryView(self, self.history_capture,
+                                               min(50000, app.config["scrollback"]))
+        overlay.add(self.history.stack)
         overlay.add_overlay(self.banner)
         overlay.add_overlay(self.find_bar)
         self.box.pack_start(self.header, False, False, 0)
@@ -2486,7 +2500,8 @@ class Pane:
 
     def update_title(self):
         self.index.set_text(str(self.app.position_of(self) + 1))
-        self.label.set_text(self.name + ("  ·  exited" if self.exited else ""))
+        self.label.set_text(" · ".join(filter(None, (self.name, self.agent, self.usage))))
+        self.label.set_tooltip_text(self.label.get_text() + "\nDrag to swap · double-click to zoom")
         self.cwd_label.set_text(compact_path(self.cwd))
         self.cwd_label.set_tooltip_text(short_path(self.cwd) or None)
         zoomed = self.app.zoom and self.app.active is self
@@ -2554,6 +2569,44 @@ class Pane:
         else:
             ctx.remove_class("focused")
 
+    def copy_last_output(self):
+        target = tmux_target(self.cmd, self.name)
+
+        def finished(text, error):
+            if self.dead:
+                return
+            if error:
+                self.app.toast("Cannot copy last command", detail=error, kind="warn")
+            else:
+                interaction.copy_text(text)
+                self.app.toast("Copied last command output" if text else "Last command produced no output")
+        interaction.background(lambda: output.last_output(target), finished)
+
+    def enable_command_capture(self):
+        dialog, _body = self.app.new_dialog(
+            "Enable Bash command capture?",
+            "Use this at an idle Bash prompt in this pane. The hook lasts for this shell only. "
+            "It keeps the last command output in your private application cache.")
+        self.app.add_actions(dialog, "Enable in this pane", default_ok=False)
+        if self.app.run_dialog(dialog):
+            self.send_text(output.setup_command())
+
+    def history_capture(self):
+        """Snapshot GTK-only state now; returned work may run on a worker thread."""
+        target = tmux_target(self.cmd, self.name)
+        limit = max(500, min(50000, self.app.config["scrollback"]))
+        self.history.limit = limit
+        if not target:
+            text = self.visible_text() or ""
+            return lambda: text
+
+        def capture():
+            text = tmux_capture(target, limit)
+            if text is None:
+                raise RuntimeError("tmux history unavailable; session may have ended")
+            return "\n".join(text.rstrip("\n").splitlines()[-limit:])
+        return capture
+
     def visible_text(self):
         try:
             return without_status_line(self.term.get_text_format(Vte.Format.TEXT))
@@ -2600,7 +2653,7 @@ class Pane:
             self.poll_text = fresh_text
             self.dirty = False
         now = GLib.get_monotonic_time()
-        command = state.foreground_command(self.pid) if self.pid else None
+        command = self.command or (state.foreground_command(self.pid) if self.pid else None)
         age = (now - self.output_at) / 1e6 if self.output_at else None
         self.set_state(state.classify_state(
             self.poll_text, foreground_cmd=command, exited=self.exited,
@@ -2632,14 +2685,9 @@ class Pane:
                      "state-exited", "state-failed"):
             ctx.remove_class(name)
         ctx.add_class("state-%s" % fresh)
-        badge = state.state_badge(fresh)
-        if badge:
-            self.state_label.set_text(badge)
-            self.state_label.set_tooltip_text(state_text(fresh))
-            reveal(self.state_label)
-        else:
-            self.state_label.set_tooltip_text(None)
-            self.state_label.hide()
+        self.state_label.set_text(state.state_badge(fresh) or "idle")
+        self.state_label.set_tooltip_text(state_text(fresh))
+        reveal(self.state_label)
         self.app.on_pane_state(self, fresh)
         self.app.add_event("state", pane=self.name, state=fresh)
 
@@ -2745,6 +2793,10 @@ class Pane:
     def spawn(self):
         if self.dead:
             return False
+        self.generation += 1
+        generation = self.generation
+        self.command = self.agent = self.usage = ""
+        self.sample = None
         had_child = self.spawned
         self.spawned = False
         self.set_exited(False)
@@ -2754,12 +2806,13 @@ class Pane:
         try:
             self.term.spawn_async(
                 Vte.PtyFlags.DEFAULT,
-                self.app.config["cwd"],
+                settings.launch_directory(self.app.config["panes"][self.slot], self.app.config["cwd"]),
                 argv,
                 env_list(self.slot),
-                GLib.SpawnFlags.SEARCH_PATH_FROM_ENVP,
+                GLib.SpawnFlags.DEFAULT,
                 None, None, -1, None,
-                self.on_spawn_finished,
+                lambda term, pid, error: self.on_spawn_finished(term, pid, error)
+                if generation == self.generation and not self.dead else None,
             )
         except Exception as exc:
             self.term.feed(("cligrid: cannot start pane: %s\r\n" % exc).encode())
@@ -2788,7 +2841,6 @@ class Pane:
     def on_spawn_finished(self, terminal, pid, error):
         if error is not None:
             message = getattr(error, "message", None) or str(error)
-            sys.stderr.write("cligrid: cannot start pane %s: %s\n" % (self.name, message))
             self.spawned = False
             self.term.feed(("cligrid: %s\r\n" % message).encode())
             self.set_exited(True, "Could not start this pane", message)
@@ -2833,7 +2885,10 @@ class Pane:
         return False
 
     def copy_text(self):
-        text = terminal_selection(self.term) or getattr(self, "_selection", "")
+        if getattr(self, "history", None) and self.history.opened:
+            self.history.copy_selection()
+            return True
+        text = terminal_selection(self.term)
         if not text:
             try:
                 if self.term.get_has_selection():
@@ -2850,23 +2905,29 @@ class Pane:
         return write_clipboard(text, clipboard=clip)
 
     def paste_text(self):
-        clip, _primary = gtk_clipboards()
-        text = clipboard_text(clipboard=clip)
-        if text:
-            return paste_into_terminal(self.term, text)
-        try:
-            self.term.paste_clipboard()
-            return True
-        except Exception:
-            return False
+        def received(text):
+            if self.dead:
+                return
+            ok = paste_into_terminal(self.term, text)
+            self.app.toast("Pasted" if ok else "Clipboard has no text or paste failed",
+                           kind="success" if ok else "warn")
+        interaction.request_clipboard(received)
+        return True
 
     def on_selection(self, term):
-        text = terminal_selection(term)
-        if text:
-            self._selection = text
-            if THEME.get("copy_on_select"):
-                clip, _primary = gtk_clipboards()
-                write_clipboard(text, clipboard=clip)
+        self._selection = terminal_selection(term)
+        if getattr(self, "_copy_source", 0):
+            GLib.source_remove(self._copy_source)
+            self._copy_source = 0
+        if self._selection and self.app.config.get("copy_on_select", False):
+            self._copy_source = GLib.timeout_add(180, self.copy_settled_selection)
+
+    def copy_settled_selection(self):
+        self._copy_source = 0
+        if not self.dead and self._selection:
+            clip, _primary = gtk_clipboards()
+            write_clipboard(self._selection, clipboard=clip)
+        return False
 
     def show_find(self):
         reveal(self.find_bar)
@@ -2971,9 +3032,6 @@ class Pane:
     def on_term_click(self, widget, event):
         self.app.set_active(self)
         if event.button == 3:
-            text = terminal_selection(self.term)
-            if text:
-                self._selection = text
             self.app.popup_menu(self, event)
             return True
         if event.button == 1 and (event.state & Gdk.ModifierType.CONTROL_MASK):
@@ -3013,6 +3071,9 @@ class Pane:
 class CliGrid:
     def __init__(self, self_test=False):
         global THEME, CSS
+        self.timeline = notifications.Timeline()
+        self.inventory = {}
+        self.sampling = False
         self.self_test = self_test
         self.config = load_config()
         self.quitting = False
@@ -3121,9 +3182,13 @@ class CliGrid:
         self.render()
         self.prepare_size()
 
+        interaction.background(lambda: output.clear_cache(7 * 86400), self.cache_result)
+        GLib.timeout_add_seconds(3600, self.expire_cache)
         self.socket_service = self.start_socket()
         self.win.connect("map-event", self.on_map)
         self.win.show_all()
+        for pane in self.panes:
+            pane.header.set_visible(not self.config["view"]["minimal"])
         self.win.present()
         display = Gdk.Display.get_default()
         if display is not None:
@@ -3326,19 +3391,20 @@ class CliGrid:
 
     def render(self):
         """Attach the panes to the grid in the configured shape."""
+        for pane in self.panes:
+            parent = pane.box.get_parent()
+            if parent is not None:
+                parent.remove(pane.box)
         for child in list(self.grid.get_children()):
             self.grid.remove(child)
         if self.zoom:
             self.grid.attach(self.active.box, 0, 0, layout.SUBCOLS, 1)
         else:
             cells = layout.cells(len(self.order), self.layout_shape, self.layout_groups())
-            for cell in cells:
-                pane = self.cell_pane(cell)
-                if pane is not None:
-                    self.grid.attach(pane.box, cell["col"], cell["row"],
-                                     cell["span"], cell.get("rowspan", 1))
+            interaction.attach_cells(self.grid, cells, self.cell_pane, self.config["view"]["dividers"])
         self.grid.show_all()
         for pane in self.panes:
+            pane.header.set_visible(not self.config["view"]["minimal"])
             pane.set_focused(pane is self.active)
             pane.set_tint(self.position_of(pane))
             pane.update_title()
@@ -3372,6 +3438,8 @@ class CliGrid:
         badge and slow enough that twenty panes stay cheap."""
         if self.quitting:
             return False
+        if not self.sampling:
+            self.sample_panes()
         for pane in self.panes:
             pane.refresh_cwd()
             if not pane.dead:
@@ -3657,15 +3725,7 @@ class CliGrid:
         return alerted
 
     def jump_to_attention(self):
-        """Focus the next pane that rang its bell, else the next with new output."""
-        start = self.order.index(self.active) if self.active in self.order else -1
-        ring = self.order[start + 1:] + self.order[:start + 1]
-        for kind in ("alert", "activity"):
-            for pane in ring:
-                if pane.mark == kind:
-                    self.set_active(pane)
-                    return True
-        return False
+        return self.jump_to_blocked()
 
     def zoom_pane(self, pane):
         self.set_active(pane)
@@ -3858,7 +3918,8 @@ class CliGrid:
         # The Pango prediction can miss VTE's real cell size by a pixel. Once the
         # allocation stops moving, step down if the smallest pane is short, and
         # cap that size for this allocation so autosize does not climb back.
-        if (settled and not self.zoom and self.font_size > 7):
+        if (settled and self.config["auto_font"] and not self.zoom
+                and self.font_size > self.config["min_font_size"]):
             cols = min(p.term.get_column_count() for p in self.order)
             visible_rows = layout.short_rows(len(self.order), self.layout_shape)
             shape_cols = layout.shape_for(len(self.order), self.layout_shape)[0]
@@ -3882,7 +3943,8 @@ class CliGrid:
         return (alloc.width, alloc.height, len(self.order), self.layout_shape, self.zoom)
 
     def autosize_font(self):
-        size = self.best_font_size()
+        size = (self.best_font_size() if self.config["auto_font"]
+                else self.config["font_size"])
         if size and size != self.font_size:
             self.apply_font_all(size)
 
@@ -3906,9 +3968,9 @@ class CliGrid:
         text_h = cell_h - 2 - header_h - PANE_INSET - 2 * pad
         if text_w < 40 or text_h < 40:
             return None
-        base_size, min_size = 22, 7  # Automatic readability bounds, independent of legacy preferences.
+        base_size, min_size = 32, self.config["min_font_size"]
         cap = self._font_caps.get(self.font_key())
-        top = min(base_size, cap) if cap else base_size
+        top = max(min_size, min(base_size, cap) if cap else base_size)
         if not hasattr(self, "_trace"):
             self._trace = []
         for size in range(top, min_size - 1, -1):
@@ -3977,7 +4039,8 @@ class CliGrid:
         term = self.active.term
         cols, rows = term.get_column_count(), term.get_row_count()
         facts = ["%d×%d" % (cols, rows)]
-        self.font_btn.set_label("%s · Auto %dpt ▾" % (self.config["font"], self.font_size))
+        self.font_btn.set_label("%s · %s %dpt ▾" % (
+            self.config["font"], "Auto" if self.config["auto_font"] else "Fixed", self.font_size))
         if self.waiting_count:
             facts.append("%d waiting" % self.waiting_count)
         if self.prefix_armed:
@@ -4021,12 +4084,18 @@ class CliGrid:
         key = Gdk.keyval_name(event.keyval) or ""
         ctrl = bool(event.state & Gdk.ModifierType.CONTROL_MASK)
         shift = bool(event.state & Gdk.ModifierType.SHIFT_MASK)
+        focus = self.win.get_focus()
+        if isinstance(focus, (Gtk.Entry, Gtk.TextView)):
+            return False
+        if self.active and shift and not ctrl and key in ("Page_Up", "Page_Down"):
+            self.active.history.open(fraction=0.9 if key == "Page_Up" else 1)
+            return True
         if self.prefix_armed:
             return self.handle_prefixed_key(key)
         if ctrl and shift and key in self.prefix_keys():
             self.arm_prefix()
             return True
-        has_sel = bool(self.active and getattr(self.active, "_selection", ""))
+        has_sel = False
         if not has_sel and self.active is not None and self.active.term is not None:
             try:
                 has_sel = bool(self.active.term.get_has_selection())
@@ -4105,6 +4174,11 @@ class CliGrid:
             ("reset.pane", "Reset the focused pane", "Ctrl+Shift+R", lambda: self.reset_pane(self.active)),
             ("reset.all", "Reset every pane", "Ctrl+Shift+N", lambda: self.fresh_sessions(confirm=True)),
             ("fill.all", "Run one command in every pane", "Ctrl+Shift+E", self.show_fill_dialog),
+            ("history", "History / text selection", "Ctrl+Shift+O",
+             lambda: self.active.history.open()),
+            ("font.increase", "Increase font size", "Ctrl+Shift++", lambda: self.change_font_size(1)),
+            ("font.decrease", "Decrease font size", "Ctrl+Shift+[", lambda: self.change_font_size(-1)),
+            ("font.reset", "Reset font size", "Ctrl+Shift+\\", lambda: self.change_font_size(0)),
             ("copy", "Copy the selection", "Ctrl+Shift+C or Ctrl+C",
              lambda: self.active and self.active.copy_text()),
             ("paste", "Paste into the focused pane", "Ctrl+Shift+V or Ctrl+V",
@@ -4160,34 +4234,16 @@ class CliGrid:
             self.focus_slot((self.order.index(self.active) - 1) % len(self.order) + 1)
 
     def paste_to_all(self):
-        clip, _primary = gtk_clipboards()
-        text = clipboard_text(clipboard=clip)
-        sent = 0
-        for pane in self.panes:
-            if text:
-                if paste_into_terminal(pane.term, text):
-                    sent += 1
-                continue
-            try:
-                pane.term.paste_clipboard()
-                sent += 1
-            except Exception:
-                pass
-        self.toast("Pasted into %d%s" % (sent, " panes" if sent != 1 else " pane"))
+        interaction.show_broadcast(self, paste_into_terminal)
 
     def jump_to_blocked(self):
         """Focus the next pane waiting for an answer, else the next with a bell,
         else the next with new output."""
-        start = self.order.index(self.active) if self.active in self.order else -1
-        ring = self.order[start + 1:] + self.order[:start + 1]
-        for _kind, match in (("blocked", lambda p: state.needs_input(p.state)),
-                            ("bell", lambda p: p.mark == "alert"),
-                            ("output", lambda p: p.mark == "activity")):
-            for pane in ring:
-                if match(pane):
-                    self.set_active(pane)
-                    return True
-        return False
+        pane = notifications.next_attention(self.order, self.active)
+        if pane is None:
+            return False
+        self.set_active(pane)
+        return True
 
     def apply_theme(self, name, save=True, restyle=True):
         """Switch themes at runtime: the terminal palette, the window stylesheet
@@ -4284,6 +4340,7 @@ class CliGrid:
         rebuilds its panes on the new list. tmux sessions in both workspaces keep
         running: only the clients are detached."""
         if save:
+            self.save_state()
             save_config(self.config)
         target = workspace.set_active(read_store(), name)
         active = workspace.active_workspace(target)
@@ -4293,41 +4350,25 @@ class CliGrid:
         write_store(_STORE["cfg"])
         self.config = flatten_config(target)
         self.layout_shape = self.config.get("layout") or "auto"
-        self.set_pane_count(self.config["pane_count"], save=False)
-        for pane in self.panes:
-            old = tmux_target(pane.cmd, pane.name)
-            if old:
-                detach_tmux_client(old)
-            pane.pending_fresh = True  # the detach makes the child exit; ignore it
-            pane.quick_exits = 0
-        for index, pane in enumerate(self.panes):
-            entry = self.config["panes"][index]
-            pane.slot = index
-            pane.name = entry["name"]
-            pane.cmd = entry["cmd"]
-            pane.branch = ""
-            pane.poll_text = None
-            pane.update_title()
+        old_panes = self.panes
+        self.zoom = False
+        self.panes = [Pane(self, i) for i in range(self.config["pane_count"])]
         self.order = list(self.panes)
         self.active = self.panes[0]
-        self.zoom = False
+        for pane in old_panes:
+            sessions.retire(pane)
+        self.timeline = notifications.Timeline()
+        self.inventory = {}
         self.keymap = self.build_keymap()
-        self.rebuild_pills()
+        self._metrics_cache = {}
+        self._font_caps = {}
+        if not self.restore_state():
+            self.after_count_change()
+        self.mark_state_dirty()
         self.add_event("workspace", name=active["name"])
         self.toast("Workspace: %s" % active["name"], kind="success",
                    detail="%d panes" % len(self.panes))
-        GLib.timeout_add(150, self._finish_workspace_switch)
         return active["name"]
-
-    def _finish_workspace_switch(self):
-        for pane in self.panes:
-            pane.pending_fresh = False
-            pane.spawn()
-        self.set_active(self.order[0])
-        self.focus_active()
-        self.mark_state_dirty()
-        self.update_status()
-        return False
 
     def switch_workspace_step(self, step):
         """Next or previous workspace, in stored order."""
@@ -4365,7 +4406,18 @@ class CliGrid:
             "recents": self.palette_recents,
         }
         try:
-            write_json_atomic(os.path.join(CONFIG_DIR, "state.json"), data)
+            path = os.path.join(CONFIG_DIR, "state.json")
+            try:
+                with open(path) as handle:
+                    old = json.load(handle)
+            except (OSError, ValueError):
+                old = {}
+            views = old.get("views", {}) if isinstance(old, dict) else {}
+            if not isinstance(views, dict):
+                views = {}
+            views[self.workspace_name()] = dict(data)
+            data["views"] = views
+            write_json_atomic(path, data)
         except OSError:
             pass
         self._state_dirty = False
@@ -4381,13 +4433,20 @@ class CliGrid:
                 data = json.load(handle)
         except (OSError, ValueError):
             return False
+        if not isinstance(data, dict):
+            return False
+        views = data.get("views", {})
+        if isinstance(views, dict):
+            data = views.get(self.workspace_name(), data)
+        if not isinstance(data, dict):
+            return False
         if str(data.get("workspace")) != self.workspace_name():
             return False
         try:
             order = [self.panes[int(slot)] for slot in data.get("order", [])]
         except (TypeError, ValueError, IndexError):
             return False
-        if len(order) != len(self.panes):
+        if len(order) != len(self.panes) or len(set(order)) != len(order):
             return False
         self.order = order
         active = as_int(data.get("active"), 0)
@@ -4423,6 +4482,8 @@ class CliGrid:
         scroller.set_min_content_height(300)
         scroller.add(view)
         body.pack_start(scroller, True, True, 0)
+        body.pack_start(interaction.button("Test clipboard…", lambda: interaction.clipboard_test(self)),
+                        False, False, 0)
         self.add_actions(dialog, "Close", cancel=None)
         self.run_dialog(dialog)
 
@@ -4744,67 +4805,7 @@ class CliGrid:
         return False
 
     def show_search_all(self):
-        """Search every pane's screen and jump to a match."""
-        dialog, body = self.new_dialog(
-            "Search every pane", "Case insensitive, over each pane's scrollback.", width=640)
-        entry = Gtk.Entry()
-        entry.set_placeholder_text("text to find")
-        set_accessible(entry, "Search every pane")
-        body.pack_start(entry, False, False, 0)
-        summary = styled(Gtk.Label(label="", xalign=0.0), "field-hint")
-        body.pack_start(summary, False, False, 0)
-        results = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        scroller = Gtk.ScrolledWindow()
-        scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        scroller.set_min_content_height(260)
-        scroller.add(results)
-        body.pack_start(scroller, True, True, 0)
-
-        def run(_widget=None):
-            for child in list(results.get_children()):
-                results.remove(child)
-            needle = entry.get_text().strip()
-            if not needle:
-                summary.set_text("Type something to search for.")
-                results.show_all()
-                return
-            lowered = needle.lower()
-            panes_hit = 0
-            lines_hit = 0
-            for pane in self.order:
-                text = pane.visible_text() or ""
-                matches = [line for line in text.splitlines() if lowered in line.lower()]
-                if not matches:
-                    continue
-                panes_hit += 1
-                lines_hit += len(matches)
-                for line in matches[:4]:
-                    row = styled(Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8),
-                                 "result-row")
-                    row.pack_start(styled(Gtk.Label(
-                        label="%d %s" % (self.position_of(pane) + 1, pane.name),
-                        xalign=0.0), "result-pane"), False, False, 0)
-                    label = styled(Gtk.Label(label=line.strip()[:110] or "(blank)", xalign=0.0),
-                                   "result-line")
-                    label.set_ellipsize(Pango.EllipsizeMode.END)
-                    row.pack_start(label, True, True, 0)
-                    go = Gtk.Button(label="Go")
-                    go.connect("clicked", lambda _b, target=pane, term=needle: self.focus_find(target, term))
-                    set_accessible(go, "Go to pane %s" % pane.name)
-                    row.pack_end(go, False, False, 0)
-                    results.pack_start(row, False, False, 0)
-            summary.set_text(
-                "No match in %d panes." % len(self.order) if not panes_hit
-                else "%d line%s in %d pane%s." % (lines_hit, "" if lines_hit == 1 else "s",
-                                                  panes_hit, "" if panes_hit == 1 else "s"))
-            results.show_all()
-
-        entry.connect("activate", run)
-        self.add_actions(dialog, "Close", cancel=None)
-        dialog.show_all()
-        entry.grab_focus()
-        dialog.run()
-        dialog.destroy()
+        interaction.show_search(self)
 
     def focus_find(self, pane, needle):
         """Focus a pane and search for a term inside it."""
@@ -4815,12 +4816,18 @@ class CliGrid:
         """Pane menu, from a right-click (event) or the pane's ⋮ button (widget)."""
         self.set_active(pane)
         zoomed = self.zoom and pane is self.active
+        selected = terminal_selection(pane.term)
         menu = Gtk.Menu()
         entries = (
             ("Back to the grid" if zoomed else "Zoom pane", lambda: self.zoom_pane(pane), "<Ctrl><Shift>z"),
             ("Find…", pane.show_find, "<Ctrl><Shift>g"),
+            ("History / text selection…", pane.history.open, "<Ctrl><Shift>o"),
+            ("Broadcast group…", lambda: self.edit_group(pane), None),
+            ("Copy last command output", pane.copy_last_output, None),
+            ("Enable Bash command capture…", pane.enable_command_capture, None),
             None,
-            ("Copy", pane.copy_text, "<Ctrl><Shift>c"),
+            ("Copy", lambda: interaction.copy_text(selected) if selected else pane.copy_text(),
+             "<Ctrl><Shift>c"),
             ("Paste", pane.paste_text, "<Ctrl><Shift>v"),
             ("Select all", pane.term.select_all, None),
             None,
@@ -4849,9 +4856,103 @@ class CliGrid:
         else:
             menu.popup_at_pointer(event)
 
+    def toggle_view(self, option):
+        view = self.config["view"]
+        view[option] = not view[option]
+        save_config(self.config)
+        self.render()
+
+    def edit_group(self, pane):
+        entry = self.config["panes"][pane.slot]
+
+        def assign(name):
+            if pane in self.panes:
+                entry["group"] = "" if name == "-" else name[:32]
+                save_config(self.config)
+
+        self.prompt("Broadcast group", "Use the same name on related panes. Enter - to remove.",
+                    entry.get("group", ""), assign)
+
+    def snapshot(self, name):
+        save_config(self.config)
+        store = read_store()
+        if workspace.slug(name) in {workspace.slug(n) for n in workspace.workspace_names(store)}:
+            self.toast("Choose a new workspace name", kind="warn")
+            return
+        entries = [dict(self.config["panes"][p.slot], cwd=p.cwd) for p in self.order]
+        updated = workspace.add_workspace(store, name, panes=entries, copy_from=self.workspace_name())
+        write_store(updated)
+        set_store(updated)
+        self.toast("Saved snapshot " + name, kind="success")
+
+    def sample_panes(self):
+        rows = [(p, p.generation, tmux_target(p.cmd, p.name), p.pid)
+                for p in self.panes if pane_ops.available(p)]
+        monitor = self.config["view"]["monitor"]
+        self.sampling = True
+
+        def collect():
+            inventory = sessions.inventory() if any(row[2] for row in rows) else {}
+            samples = []
+            for pane, generation, target, pid in rows:
+                _, root, command, cwd = inventory.get(target, ("", pid, "", ""))
+                samples.append((pane, generation, cwd, *agents.foreground(root, command, monitor)))
+            return inventory, samples
+
+        def done(value, error):
+            self.sampling = False
+            if error or self.quitting:
+                return
+            inventory, samples = value
+            if any(p not in self.panes for p, *_ in samples):
+                return
+            self.inventory = inventory
+            for pane, generation, cwd, command, sample in samples:
+                if generation != pane.generation or not pane_ops.available(pane):
+                    continue
+                pane.command = command
+                agent = agents.identify(command)
+                usage = agents.resources(pane.sample, sample)
+                pane.sample = sample
+                if (agent, usage) != (pane.agent, pane.usage) or (cwd and cwd != pane.cwd):
+                    pane.cwd = cwd or pane.cwd
+                    pane.agent, pane.usage = agent, usage
+                    pane.update_title()
+                self.timeline.observe(pane, GLib.get_monotonic_time())
+
+        interaction.background(collect, done)
+
+    def overview(self):
+        interaction.overview(self, tmux_target, read_store(), sessions.inventory)
+
+    def cache_result(self, count, error):
+        if error and not self.quitting:
+            self.toast("Could not clear command cache", detail=error, kind="warn")
+
+    def expire_cache(self):
+        interaction.background(lambda: output.clear_cache(7 * 86400), self.cache_result)
+        return not self.quitting
+
+    def clear_output(self):
+        dialog, _ = self.new_dialog("Clear captured output?", "Delete cached commands for all panes. "
+                                    "Terminal history stays available.")
+        self.add_actions(dialog, "Clear", default_ok=False)
+        if self.run_dialog(dialog):
+            interaction.background(output.clear_cache, lambda n, err: self.cache_result(n, err)
+                                   if err else self.toast("Cleared captured output"))
+
     def show_app_menu(self):
         menu = Gtk.Menu()
         entries = (
+            ("Overview, activity and sessions…", self.overview, None),
+            ("Show pane headers" if self.config["view"]["minimal"] else "Hide pane headers",
+             lambda: self.toggle_view("minimal"), None),
+            ("Equal widths" if self.config["view"]["dividers"] else "Draggable column dividers",
+             lambda: self.toggle_view("dividers"), None),
+            ("Hide CPU and memory" if self.config["view"]["monitor"] else "Show CPU and memory",
+             lambda: self.toggle_view("monitor"), None),
+            ("Clear captured output…", self.clear_output, None),
+            None,
             ("Run in all panes…", self.show_fill_dialog, "<Ctrl><Shift>e"),
             ("Add pane", self.add_pane, None, len(self.panes) < MAX_PANES),
             ("Remove focused pane", lambda: self.remove_window(self.active),
@@ -4925,6 +5026,12 @@ class CliGrid:
         if not names:
             menu.append(menu_item("No workspaces", lambda: None, sensitive=False))
         menu.append(Gtk.SeparatorMenuItem())
+        for preset in workspace.PRESETS:
+            menu.append(menu_item("New %s workspace…" % preset,
+                                  lambda name=preset: self.create_preset(name)))
+        menu.append(menu_item("Save snapshot…", lambda: self.prompt(
+            "Save workspace snapshot", "Keep commands, directories and layout as a named workspace. "
+            "Existing tmux sessions stay shared.", "", self.snapshot)))
         menu.append(menu_item("Save workspace", self.save_workspace))
         menu.append(menu_item("Save workspace as…", self.prompt_workspace_name))
         menu.append(menu_item("Rename workspace…", lambda: self.prompt_workspace_name(rename=True)))
@@ -4934,6 +5041,13 @@ class CliGrid:
         menu.show_all()
         menu.popup_at_widget(self.ws_btn, Gdk.Gravity.SOUTH_WEST,
                              Gdk.Gravity.NORTH_WEST, None)
+
+    def create_preset(self, name):
+        save_config(self.config)
+        store, target = workspace.add_preset(read_store(), name, self.active.cwd or self.config["cwd"])
+        set_store(store)
+        write_store(store)
+        self.switch_workspace(target)
 
     def refresh_workspace_chip(self):
         """Keep the header chip naming the workspace the window is showing."""
@@ -5119,9 +5233,16 @@ class CliGrid:
         self.autosize_font()
         self.update_status()
 
+    def change_font_size(self, delta):
+        self.config["auto_font"] = False
+        self.config["font_size"] = max(7, min(32, self.font_size + delta)) if delta else 11
+        save_config(self.config)
+        self.apply_font_all(self.config["font_size"])
+        self.update_status()
+
     def show_font_dialog(self):
         dialog, body = self.new_dialog(
-            "Terminal font", "Font size automatically fits the window and pane layout.", width=460)
+            "Terminal font", "Choose a fixed size or fit panes above your readability floor.", width=460)
         fonts = Gtk.ComboBoxText()
         names = self.list_mono_fonts()
         for name in names:
@@ -5130,10 +5251,25 @@ class CliGrid:
         set_accessible(fonts, "Font family")
         body.pack_start(Gtk.Label(label="Font family", xalign=0), False, False, 0)
         body.pack_start(fonts, False, False, 0)
+        auto = Gtk.CheckButton(label="Automatically fit font to panes")
+        auto.set_active(self.config["auto_font"])
+        body.pack_start(auto, False, False, 0)
+        sizes = []
+        for label, key in (("Fixed size (points)", "font_size"), ("Minimum auto size", "min_font_size")):
+            body.pack_start(Gtk.Label(label=label, xalign=0), False, False, 0)
+            spin = Gtk.SpinButton.new_with_range(7, 32, 1)
+            spin.set_value(self.config[key])
+            set_accessible(spin, label)
+            body.pack_start(spin, False, False, 0)
+            sizes.append(spin)
         self.add_actions(dialog, "Apply")
         dialog.show_all()
         accepted = dialog.run() == Gtk.ResponseType.OK
         family = fonts.get_active_text()
+        if accepted:
+            self.config["auto_font"] = auto.get_active()
+            self.config["font_size"] = sizes[0].get_value_as_int()
+            self.config["min_font_size"] = sizes[1].get_value_as_int()
         dialog.destroy()
         if accepted:
             self.set_terminal_font(family)
@@ -5172,6 +5308,7 @@ class CliGrid:
         return True
 
     def detach_pane(self, pane):
+        pane.history.close()
         pane.dead = True
         if self.active is pane or self.active not in self.order:
             self.active = self.order[0]
@@ -5192,7 +5329,8 @@ class CliGrid:
         if pane is None or pane not in self.panes:
             return False
         leftover = drop_pane_config(
-            [{"name": item.name, "cmd": item.cmd} for item in self.panes],
+            [dict(entry, name=item.name, cmd=item.cmd) for item, entry in
+             zip(self.panes, normalize_panes(self.config.get("panes"), len(self.panes)))],
             self.panes.index(pane),
         )
         if leftover is None:
@@ -5318,6 +5456,8 @@ class CliGrid:
         row(right, "Scrollback lines", scroll)
         banner = switch(self.config.get("banner", True))
         row(right, "Welcome banner", banner)
+        copy_select = switch(self.config.get("copy_on_select", False))
+        row(right, "Copy on selection", copy_select)
 
         prefix = combo(PREFIX_CHOICES, self.config.get("prefix") or "space")
         guard = combo(
@@ -5338,6 +5478,7 @@ class CliGrid:
             self.config["scrollback"] = int(scroll.get_value())
             self.config["cursor_blink"] = bool(blink.get_active())
             self.config["banner"] = bool(banner.get_active())
+            self.config["copy_on_select"] = bool(copy_select.get_active())
             self.config["bell_alerts"] = bool(bell.get_active())
             self.config["activity_marks"] = bool(activity.get_active())
             self.config["notify_desktop"] = bool(notify.get_active())
@@ -5349,8 +5490,6 @@ class CliGrid:
             self.config["prefix"] = prefix.get_active_id() or self.config["prefix"]
             chosen_guard = guard.get_active_id() or self.config["guard"]
             self.config["guard"] = chosen_guard if chosen_guard in control.GUARD_MODES else "panes"
-            if self.config["min_font_size"] > self.config["font_size"]:
-                self.config["min_font_size"] = self.config["font_size"]
             self.set_pane_count(int(windows.get_value()), save=False)
             save_config(self.config)
             self._metrics_cache = {}
@@ -5452,6 +5591,10 @@ class CliGrid:
             body.reorder_child(icon, 0)
         body.pack_start(styled(Gtk.Label(label="Version %s" % VERSION, xalign=0.0), "about-version"),
                         False, False, 0)
+        location = Gtk.Label(label="Running from: " + os.path.abspath(__file__), xalign=0)
+        location.set_selectable(True)
+        location.set_line_wrap(True)
+        body.pack_start(location, False, False, 0)
         body.pack_start(styled(Gtk.Label(
             label="Developed by %s, %s" % (AUTHOR, ORG), xalign=0.0), "about-author"),
                         False, False, 0)
@@ -5625,6 +5768,8 @@ class CliGrid:
 
     def add_event(self, kind, **fields):
         """Record an event and push it to every subscriber that wants that kind."""
+        if kind in ("spawn", "exit", "state") and hasattr(self, "timeline"):
+            self.timeline.record(fields.get("pane", ""), fields.get("state", kind))
         event = self.event_log.add(kind, **fields)
         for subscriber in list(self.subscribers):
             kinds = subscriber["kinds"]
@@ -6128,6 +6273,7 @@ class CliGrid:
         for holder in list(self.subscribers) + list(self.waiters):
             self.drop_holder(holder)
         if self.socket_service:
+            self.socket_service.stop()
             self.socket_service.close()
         try:
             if os.path.exists(SOCKET_PATH):

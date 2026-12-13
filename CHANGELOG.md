@@ -1,5 +1,15 @@
 # Changelog
 
+## 4.4.0 — 2026-12-12
+
+- Switch workspaces without detaching other tmux clients.
+- Check pane identity before broadcasting and report failed paste or Enter delivery.
+- Search history off the GTK thread and keep results from available panes.
+- Add named broadcast groups, workspace snapshots, agent labels, optional foreground
+  CPU and memory readings, an activity timeline and a tmux session overview.
+- Add draggable column dividers, a compact pane list and optional hidden headers.
+- Expire captured command output after seven days and offer manual clearing.
+
 ## 4.3.0 — 2026-09-18
 
 ### Added

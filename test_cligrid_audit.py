@@ -175,6 +175,7 @@ class ConfigurationTests(unittest.TestCase):
             finally:
                 os.umask(old)
                 if service:
+                    service.stop()
                     service.close()
 
 

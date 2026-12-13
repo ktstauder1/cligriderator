@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cligrid"
-version = "4.3.0"
+version = "4.4.0"
 description = "Cli Griderator GTK3 and VTE terminal grid"
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -43,7 +43,8 @@ max-complexity = 20
 # Every cligrid*.py in the repository. test_cligrid_release.py fails when a
 # module is added here or on disk without the other.
 py-modules = [
+  "cligrid_agents", "cligrid_notifications", "cligrid_sessions", "cligrid_settings", "cligrid_pane",
   "cligrid", "cligrid_art", "cligrid_control", "cligrid_doctor",
-  "cligrid_keymap", "cligrid_layout", "cligrid_palette", "cligrid_state",
+  "cligrid_interaction", "cligrid_keymap", "cligrid_layout", "cligrid_palette", "cligrid_state", "cligrid_output",
   "cligrid_workspace",
 ]

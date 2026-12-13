@@ -4,6 +4,7 @@ Skipped when broadwayd is not installed. HOME, XDG paths, the control socket
 and tmux's socket directory are all private, so this cannot attach to the
 person's running grid or kill their sessions.
 """
+import importlib.util
 import json
 import os
 import shutil
@@ -13,6 +14,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 APP = os.path.join(ROOT, "cligrid.py")
@@ -26,7 +28,8 @@ def _free_display():
             sock.bind(("127.0.0.1", 8080 + display))
         except OSError:
             continue
-        sock.close()
+        finally:
+            sock.close()
         return display
     return None
 
@@ -46,7 +49,7 @@ def _isolated_env(tmp, display, extra_config=None):
         "BROADWAY_DISPLAY": ":%d" % display,
         "NO_COLOR": "1",
     })
-    for key in ("WAYLAND_DISPLAY", "DISPLAY", "CLAUDE_CODE", "CLAUDE_TMPDIR"):
+    for key in ("WAYLAND_DISPLAY", "DISPLAY", "CLAUDE_CODE", "CLAUDE_TMPDIR", "TMUX", "TMUX_PANE"):
         env.pop(key, None)
     if extra_config:
         cfg_dir = os.path.join(tmp, "config", "cligrid")
@@ -56,6 +59,18 @@ def _isolated_env(tmp, display, extra_config=None):
     return env
 
 
+class IsolationTests(unittest.TestCase):
+    def test_inherited_tmux_cannot_select_live_server(self):
+        with tempfile.TemporaryDirectory(prefix="cligrid-isolation-") as tmp:
+            with patch.dict(os.environ, {"TMUX": "/tmp/live-server,123,0", "TMUX_PANE": "%7"}):
+                env = _isolated_env(tmp, 20)
+            self.assertNotIn("TMUX", env)
+            self.assertNotIn("TMUX_PANE", env)
+            self.assertEqual(env["TMUX_TMPDIR"], os.path.join(tmp, "run"))
+            self.assertEqual(env["CLIGRID_SOCKET"], os.path.join(tmp, "run", "cligrid.sock"))
+
+
+@unittest.skipUnless(importlib.util.find_spec("gi"), "requires PyGObject")
 @unittest.skipUnless(shutil.which("broadwayd"), "broadwayd is not installed")
 class BroadwaySmokeTests(unittest.TestCase):
     def _run_self_test(self, extra_config=None, timeout=25):
@@ -83,8 +98,7 @@ class BroadwaySmokeTests(unittest.TestCase):
                     server.wait(timeout=3)
                 except subprocess.TimeoutExpired:
                     server.kill()
-        if result.returncode != 0:
-            self.skipTest("Broadway self-test unavailable: %s" % (result.stderr or result.stdout)[:400])
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         line = next((row for row in result.stdout.splitlines() if row.startswith("{")), "")
         self.assertTrue(line, result.stdout[:400])
         return json.loads(line)

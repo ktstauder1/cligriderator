@@ -9,16 +9,18 @@ from copy import deepcopy
 import os
 import re
 import shlex
+import cligrid_settings as settings
 import unicodedata
 
 SCHEMA_VERSION = 2
 GLOBAL_KEYS = (
-    "fit", "font", "font_size", "min_font_size", "auto_font", "min_cols",
+    "copy_on_select", "fit", "font", "font_size", "min_font_size", "auto_font", "min_cols",
     "min_rows", "scrollback", "cursor_blink", "banner", "bell_alerts",
     "activity_marks", "notify_desktop", "notify_rules", "quiet_hours", "keymap",
     "theme", "restore_on_start", "log_level", "prefix", "fill_cmd", "guard",
 )
-WORKSPACE_KEYS = ("pane_count", "panes", "layout", "cwd", "git_branch", "sort", "stack")
+WORKSPACE_KEYS = ("pane_count", "panes", "layout", "cwd", "git_branch", "sort", "stack",
+                  "font_preferences", "view")
 _SHAPES = frozenset(
     ("auto", "master", "2x2", "2x3", "3x2", "3x3", "4x2")
     + tuple(f"1x{n}" for n in range(1, 7))
@@ -86,7 +88,7 @@ def _panes(raw, count):
         cmd = pane.get("cmd")
         if not isinstance(cmd, str):
             cmd = f"tmux new-session -A -s {shlex.quote(name)}"
-        panes.append({"name": name, "cmd": cmd})
+        panes.append({"name": name, "cmd": cmd, **settings.pane_options(pane)})
     return panes
 
 
@@ -253,3 +255,35 @@ def update_workspace(cfg, **fields) -> dict:
     workspace.update({key: deepcopy(value) for key, value in fields.items()
                       if key in WORKSPACE_KEYS})
     return validate(result)
+
+
+PRESETS = {
+    "Coding": ("master", ("Editor", "Agent", "Tests"), 11),
+    "Monitoring": ("2x2", ("Services", "Logs", "Metrics", "Shell"), 10),
+    "Research": ("2x2", ("Research", "Notes", "Experiments", "Shell"), 12),
+}
+
+
+def add_preset(cfg, preset, cwd):
+    """Create a named layout with fresh session names; never execute workloads."""
+    shape, labels, size = PRESETS[preset]
+    names = {slug(name) for name in workspace_names(cfg)}
+    name, suffix = preset, 2
+    while slug(name) in names:
+        name = f"{preset} {suffix}"
+        suffix += 1
+    taken = set()
+    for item in validate(cfg)["workspaces"]:
+        taken.update(_taken(item["panes"]))
+    panes = []
+    for index, label in enumerate(labels, 1):
+        session = f"cligrid-{slug(name)}-{index}"
+        while session in taken:
+            session += "-new"
+        taken.add(session)
+        panes.append({"name": label, "cmd": f"tmux new-session -A -s {shlex.quote(session)}"})
+    result = add_workspace(cfg, name, panes=panes, layout=shape)
+    item = _find(result, name)
+    item["cwd"] = cwd
+    item["font_preferences"] = {"auto_font": False, "font_size": size, "min_font_size": 10}
+    return result, name

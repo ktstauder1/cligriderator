@@ -90,7 +90,7 @@ class WorkspaceTests(unittest.TestCase):
 
     def test_switch_preserves_exact_global_keys(self):
         expected = (
-            "fit", "font", "font_size", "min_font_size", "auto_font", "min_cols",
+            "copy_on_select", "fit", "font", "font_size", "min_font_size", "auto_font", "min_cols",
             "min_rows", "scrollback", "cursor_blink", "banner", "bell_alerts",
             "activity_marks", "notify_desktop", "notify_rules", "quiet_hours",
             "keymap", "theme", "restore_on_start", "log_level", "prefix", "fill_cmd",

@@ -933,14 +933,15 @@ class WorkspaceSaveControlsTests(unittest.TestCase):
         self.assertEqual(self.app._metrics_cache, {})
         self.assertEqual(self.app._font_caps, {})
 
-    def test_automatic_size_ignores_legacy_manual_setting(self):
+    def test_fixed_font_is_not_overridden_by_autosizing(self):
         self.app.config["auto_font"] = False
         self.app.config["font_size"] = 48
         self.app.font_size = 48
         self.app.best_font_size = Mock(return_value=13)
         self.app.apply_font_all = Mock()
         self.app.autosize_font()
-        self.app.apply_font_all.assert_called_once_with(13)
+        self.app.apply_font_all.assert_not_called()
+        self.app.best_font_size.assert_not_called()
 
     def test_auto_size_responds_to_available_space_and_zoom(self):
         app = self.app
@@ -1041,7 +1042,7 @@ class DumpTests(unittest.TestCase):
     def test_capture_argv_reaches_back_into_history(self):
         self.assertEqual(
             cligrid.tmux_capture_argv("Build logs", 500),
-            ["tmux", "capture-pane", "-p", "-J", "-t", "=Build logs", "-S", "-500"])
+            ["tmux", "capture-pane", "-p", "-J", "-t", "=Build logs:", "-S", "-500"])
 
     def test_dump_prefers_tmux_history(self):
         pane = self.make_pane()
@@ -1132,11 +1133,11 @@ class ClipboardHelperTests(unittest.TestCase):
         self.assertTrue(cligrid.paste_into_terminal(term, "abc"))
         term.paste_text.assert_called_with("abc")
 
-    def test_paste_into_terminal_falls_back_to_feed_child(self):
+    def test_paste_into_terminal_refuses_unsafe_raw_fallback(self):
         term = Mock()
         term.paste_text.side_effect = TypeError("no paste_text")
-        self.assertTrue(cligrid.paste_into_terminal(term, "abc"))
-        term.feed_child.assert_called()
+        self.assertFalse(cligrid.paste_into_terminal(term, "abc"))
+        term.feed_child.assert_not_called()
 
     def test_copy_text_does_not_claim_primary(self):
         # VTE owns PRIMARY while text is highlighted. Claiming it ourselves
@@ -1157,6 +1158,8 @@ class ClipboardHelperTests(unittest.TestCase):
     def test_copy_on_select_does_not_claim_primary(self):
         pane = cligrid.Pane.__new__(cligrid.Pane)
         pane._selection = ""
+        pane.app = Mock(config={"copy_on_select": True})
+        pane.dead = False
         term = Mock()
         term.get_has_selection.return_value = True
         term.get_text_selected.return_value = "hello"
@@ -1165,23 +1168,28 @@ class ClipboardHelperTests(unittest.TestCase):
                 patch.object(cligrid, "gtk_clipboards", return_value=(clip, primary)), \
                 patch.object(cligrid, "write_clipboard", return_value=True) as write:
             pane.on_selection(term)
+            GLib_source = pane._copy_source
+            cligrid.GLib.source_remove(GLib_source)
+            pane.copy_settled_selection()
         self.assertEqual(pane._selection, "hello")
         self.assertIsNone(write.call_args.kwargs.get("primary"))
         term.copy_clipboard_format.assert_not_called()
 
-    def test_copy_text_uses_cached_selection_when_vte_clears_it(self):
+    def test_copy_text_refuses_stale_selection(self):
         pane = cligrid.Pane.__new__(cligrid.Pane)
         pane.term = Mock()
         pane.term.get_has_selection.return_value = False
         pane._selection = "kept"
         with patch.object(cligrid, "write_clipboard", return_value=True) as write:
-            self.assertTrue(pane.copy_text())
-        self.assertEqual(write.call_args[0][0], "kept")
+            self.assertFalse(pane.copy_text())
+        write.assert_not_called()
 
     def test_paste_text_feeds_clipboard_contents(self):
         pane = cligrid.Pane.__new__(cligrid.Pane)
         pane.term = Mock()
-        with patch.object(cligrid, "clipboard_text", return_value="pasted"), \
+        pane.dead = False
+        pane.app = Mock()
+        with patch.object(cligrid.interaction, "request_clipboard", side_effect=lambda cb: cb("pasted")), \
                 patch.object(cligrid, "paste_into_terminal", return_value=True) as paste:
             self.assertTrue(pane.paste_text())
         paste.assert_called_with(pane.term, "pasted")
